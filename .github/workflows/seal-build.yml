@@ -1,0 +1,80 @@
+name: "Seal build spring-web"
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Gradle test task selector (e.g. ':spring-web:test --tests FooTests'); empty runs the full spring-web suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    name: "Build and test spring-web (Java 8)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: gradle
+
+      - name: Gradle init script printing per-test failures/skips and a summary
+        run: |
+          cat > "$RUNNER_TEMP/seal-test-logging.gradle" <<'EOF'
+          allprojects {
+            tasks.withType(Test) {
+              testLogging {
+                events "failed", "skipped"
+                exceptionFormat "full"
+                showStandardStreams = false
+              }
+              afterSuite { desc, result ->
+                if (!desc.parent) {
+                  println "TEST SUMMARY ${path}: ${result.resultType} — tests=${result.testCount} passed=${result.successfulTestCount} failed=${result.failedTestCount} skipped=${result.skippedTestCount}"
+                }
+              }
+            }
+          }
+          EOF
+
+      - name: Build and test
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew --no-build-cache --no-daemon -I "$RUNNER_TEMP/seal-test-logging.gradle" :spring-web:jar ${{ inputs.test-filter }}
+          else
+            ./gradlew --no-build-cache --no-daemon -I "$RUNNER_TEMP/seal-test-logging.gradle" :spring-web:build \
+              -x :spring-web:checkstyleMain -x :spring-web:checkstyleTest -x :spring-web:checkstyleTestFixtures
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spring-web-jar
+          path: spring-web/build/libs/spring-web-*.RELEASE.jar
+          if-no-files-found: error
+
+      - name: Test report (summary and skipped tests with reasons)
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, collections, xml.etree.ElementTree as ET
+          tot = fail = err = skip = 0
+          reasons = collections.defaultdict(list)
+          for f in glob.glob("spring-web/build/test-results/test/*.xml"):
+              r = ET.parse(f).getroot()
+              tot += int(r.get("tests", 0)); fail += int(r.get("failures", 0))
+              err += int(r.get("errors", 0)); skip += int(r.get("skipped", 0))
+              for tc in r.iter("testcase"):
+                  s = tc.find("skipped")
+                  if s is not None:
+                      msg = (s.get("message") or (s.text or "").strip() or "no reason given").splitlines()[0][:200]
+                      reasons[msg].append(tc.get("classname").rsplit(".", 1)[-1] + "." + tc.get("name"))
+          print("=== Skipped spring-web tests by reason ===")
+          for msg, tests in sorted(reasons.items(), key=lambda kv: -len(kv[1])):
+              shown = ", ".join(tests[:6]) + (f", ... (+{len(tests)-6} more)" if len(tests) > 6 else "")
+              print(f"SKIPPED x{len(tests)} [{msg}]: {shown}")
+          print(f"=== spring-web test results: tests={tot} passed={tot-fail-err-skip} failed={fail} errors={err} skipped={skip} ===")
+          EOF
